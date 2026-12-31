@@ -96,7 +96,7 @@ fn unit(x: f64) -> bool {
     x > 0. && x < 1.
 }
 fn grid(x: &[f64]) -> bool {
-    x.len() >= 2 && x.windows(2).all(|p| p[0] < p[1] && p[1].is_finite())
+    x.len() >= 2 && x[0].is_finite() && x.windows(2).all(|p| p[0] < p[1] && p[1].is_finite())
 }
 fn bracket(x: &[f64], v: f64) -> (usize, f64) {
     let i = x
@@ -107,10 +107,6 @@ fn bracket(x: &[f64], v: f64) -> (usize, f64) {
 }
 fn mix(a: f64, b: f64, w: f64) -> f64 {
     a + w * (b - a)
-}
-fn interp(x: &[f64], y: &[f64], v: f64) -> f64 {
-    let (i, w) = bracket(x, v);
-    mix(y[i], y[i + 1], w)
 }
 fn forecast(law: Law, z: usize, k: f64) -> f64 {
     (law[z][0] + law[z][1] * k.ln()).exp()
@@ -191,6 +187,8 @@ impl Model {
     fn utility(&self, c: f64) -> f64 {
         if self.gamma == 1. {
             c.ln()
+        } else if self.gamma == 2. {
+            -1. / c
         } else {
             c.powf(1. - self.gamma) / (1. - self.gamma)
         }
@@ -241,7 +239,11 @@ impl Model {
                                                 if c <= 0. {
                                                     return Err("infeasible consumption");
                                                 }
-                                                rp * c.powf(-self.gamma)
+                                                if self.gamma == 2. {
+                                                    rp / (c * c)
+                                                } else {
+                                                    rp * c.powf(-self.gamma)
+                                                }
                                             }
                                             Method::Vfi => v,
                                         };
@@ -261,16 +263,21 @@ impl Model {
                                 )?;
                             }
                             Method::Vfi => {
+                                // Increasing differences in cash and savings imply
+                                // monotone argmax, even off a concave continuation.
+                                let mut lower = 0;
                                 for i in 0..n {
                                     let cash = r * a[i] + current_income;
                                     let mut best = f64::NEG_INFINITY;
-                                    for l in 0..n {
+                                    let start = lower;
+                                    for l in start..n {
                                         if a[l] >= cash {
                                             break;
                                         }
                                         let v = self.utility(cash - a[l]) + ev[l];
                                         if v > best {
                                             best = v;
+                                            lower = l;
                                             saving[base + i] = a[l]
                                         }
                                     }
@@ -308,7 +315,15 @@ fn invert(
     out: &mut [f64],
 ) -> Result<()> {
     for i in 0..a.len() {
-        x[i] = (a[i] + ev[i].powf(-1. / gamma) - y) / r;
+        if !ev[i].is_finite() || ev[i] <= 0. {
+            return Err("invalid marginal utility");
+        }
+        let c = if gamma == 2. {
+            1. / ev[i].sqrt()
+        } else {
+            ev[i].powf(-1. / gamma)
+        };
+        x[i] = (a[i] + c - y) / r;
     }
     if !grid(x) {
         return Err("nonmonotone endogenous grid");
@@ -325,4 +340,77 @@ fn invert(
         );
     }
     Ok(())
+}
+
+pub mod empirical;
+pub mod inference;
+pub mod profile;
+
+#[derive(Debug)]
+pub struct EulerErrors {
+    pub max_relative: f64,
+    pub rms_relative: f64,
+    pub floor_nodes: usize,
+    pub ceiling_nodes: usize,
+}
+impl Policy {
+    /// Consumption-equivalent Euler errors on all policy nodes, one-sided at constraints.
+    pub fn euler_errors(&self) -> Result<EulerErrors> {
+        let m = &self.model;
+        let n = m.assets.len();
+        let mut current = vec![0.; 2 * n];
+        let mut future = [current.clone(), current.clone()];
+        let mut report = EulerErrors {
+            max_relative: 0.,
+            rms_relative: 0.,
+            floor_nodes: 0,
+            ceiling_nodes: 0,
+        };
+        for z in 0..2 {
+            for &k in &m.capital {
+                self.at(z, k, &mut current)?;
+                let kp = forecast(self.law, z, k);
+                let (r, y) = m.prices(z, k, m.productivity[z]);
+                for (q, g) in future.iter_mut().enumerate() {
+                    self.at(q, kp, g)?
+                }
+                for (i, &choice) in current.iter().enumerate() {
+                    let e = i / n;
+                    let c = r * m.assets[i % n] + y[e] - choice;
+                    let (j, w) = bracket(&m.assets, choice);
+                    let mut mu = 0.;
+                    for (q, g) in future.iter().enumerate() {
+                        let (rp, yp) = m.prices(q, kp, m.productivity[q]);
+                        let prob = if q == z { m.stay[z] } else { 1. - m.stay[z] };
+                        let p = m.job(z, q, e);
+                        for (f, income) in yp.iter().enumerate() {
+                            let b = f * n + j;
+                            let cp = rp * choice + income - mix(g[b], g[b + 1], w);
+                            if cp <= 0. {
+                                return Err("nonpositive future consumption");
+                            }
+                            mu += prob * (if f == 0 { p } else { 1. - p }) * rp * cp.powf(-m.gamma);
+                        }
+                    }
+                    let d = 1. - (m.beta * mu).powf(-1. / m.gamma) / c;
+                    if c <= 0. || !d.is_finite() {
+                        return Err("invalid Euler residual");
+                    }
+                    let err = if choice == 0. {
+                        report.floor_nodes += 1;
+                        d.max(0.)
+                    } else if choice == m.assets[n - 1] {
+                        report.ceiling_nodes += 1;
+                        (-d).max(0.)
+                    } else {
+                        d.abs()
+                    };
+                    report.max_relative = report.max_relative.max(err);
+                    report.rms_relative += err * err;
+                }
+            }
+        }
+        report.rms_relative = (report.rms_relative / self.saving.len() as f64).sqrt();
+        Ok(report)
+    }
 }

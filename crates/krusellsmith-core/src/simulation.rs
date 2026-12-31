@@ -54,9 +54,9 @@ pub struct Equilibrium {
     pub iterations: usize,
     pub residual: f64,
 }
-struct Random(u64);
+pub(crate) struct Random(pub(crate) u64);
 impl Random {
-    fn draw(&mut self) -> f64 {
+    pub(crate) fn draw(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -127,6 +127,11 @@ impl Policy {
         let mut panel = Random(!seed);
         let mut k = m.capital[m.capital.len() / 2];
         let mut z = 0;
+        if periods >= (isize::MAX as usize) / 8
+            || matches!(engine,Engine::Panel(c) if c>isize::MAX as usize/8)
+        {
+            return Err("simulation too large");
+        }
         let mut capital = Vec::with_capacity(periods + 1);
         capital.push(k);
         let mut regimes = Vec::with_capacity(periods);
@@ -151,6 +156,7 @@ impl Policy {
             _ => 0,
         };
         let mut agents = vec![k; count];
+        let mut cells = vec![i; count];
         let mut jobs: Vec<_> = (0..count)
             .map(|_| usize::from(panel.draw() >= m.unemployment[z]))
             .collect();
@@ -165,8 +171,22 @@ impl Policy {
             } else {
                 let probs = [m.job(z, q, 0), m.job(z, q, 1)];
                 let mut sum = 0.;
-                for (v, s) in agents.iter_mut().zip(&mut jobs) {
-                    *v = interp(a, &g[*s * n..], *v);
+                for ((v, s), cell) in agents.iter_mut().zip(&mut jobs).zip(&mut cells) {
+                    // Savings usually move only one or two cells per quarter.
+                    let mut j = *cell;
+                    while j > 0 && *v < a[j] {
+                        j -= 1
+                    }
+                    while j + 2 < n && *v >= a[j + 1] {
+                        j += 1
+                    }
+                    *cell = j;
+                    let b = *s * n + j;
+                    *v = mix(
+                        g[b],
+                        g[b + 1],
+                        ((*v - a[j]) / (a[j + 1] - a[j])).clamp(0., 1.),
+                    );
                     sum += *v;
                     *s = usize::from(panel.draw() >= probs[*s]);
                 }
@@ -281,5 +301,36 @@ impl Model {
             }
         }
         Err("aggregate iteration limit")
+    }
+}
+
+impl Path {
+    /// SVD refit of the regime-specific law, retaining the actual dates for HAC.
+    /// The inner iteration uses online centered moments to avoid allocating X.
+    pub fn regression(
+        &self,
+        regime: usize,
+        burn: usize,
+    ) -> Result<(crate::inference::Regression, Vec<usize>)> {
+        use nalgebra::{DMatrix, DVector};
+        if regime >= 2
+            || self.regimes.len() + 1 != self.capital.len()
+            || burn >= self.regimes.len()
+            || self.regimes[burn..].iter().any(|&z| z >= 2)
+        {
+            return Err("invalid path or regime");
+        }
+        let t: Vec<_> = (burn..self.regimes.len())
+            .filter(|&i| self.regimes[i] == regime)
+            .collect();
+        let x = DMatrix::from_fn(t.len(), 2, |i, j| {
+            if j == 0 {
+                1.
+            } else {
+                self.capital[t[i]].ln()
+            }
+        });
+        let y = DVector::from_iterator(t.len(), t.iter().map(|&i| self.capital[i + 1].ln()));
+        Ok((crate::inference::Regression::fit(x, y)?, t))
     }
 }

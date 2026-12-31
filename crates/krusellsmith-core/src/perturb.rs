@@ -162,6 +162,7 @@ pub struct Linear {
     pub response: Vec<f64>,
     pub residual: f64,
     observation: Vec<f64>,
+    alpha: f64,
 }
 struct Workspace {
     ix: Vec<usize>,
@@ -392,6 +393,7 @@ impl Model {
                     response,
                     residual: err,
                     observation,
+                    alpha: self.alpha,
                 });
             }
             for i in 0..response.len() {
@@ -404,7 +406,7 @@ impl Model {
 impl Linear {
     pub fn step(&self, x: &[f64], innovation: f64) -> Result<Vec<f64>> {
         let h = self.observation.len();
-        if x.len() != h {
+        if x.len() != h || self.transition.len() != h * h {
             return Err("wrong state dimension");
         }
         let mut y = vec![0.; h];
@@ -423,7 +425,41 @@ impl Linear {
         {
             return Err("invalid likelihood inputs");
         }
-        let l = &self.observation;
+        self.filter(
+            data.iter().copied().map(Some),
+            sigma,
+            noise,
+            &self.observation,
+        )
+    }
+    /// Log Y = log A + alpha log K + constant for fixed labor.
+    pub fn output_loading(&self) -> Vec<f64> {
+        let mut l = self.observation.clone();
+        for v in &mut l {
+            *v *= self.alpha
+        }
+        *l.last_mut().unwrap() = 1.;
+        l
+    }
+    pub fn output_likelihood(&self, data: &[Option<f64>], sigma: f64, noise: f64) -> Result<f64> {
+        self.filter(data.iter().copied(), sigma, noise, &self.output_loading())
+    }
+    fn filter(
+        &self,
+        data: impl Iterator<Item = Option<f64>>,
+        sigma: f64,
+        noise: f64,
+        l: &[f64],
+    ) -> Result<f64> {
+        if !(sigma > 0.
+            && noise >= 0.
+            && (sigma * sigma + noise * noise).is_finite()
+            && sigma * sigma > 0.)
+            || self.transition.len() != l.len() * l.len()
+        {
+            return Err("invalid filter");
+        }
+        let mut observed = false;
         let h = l.len();
         let mut x = vec![0.; h];
         let mut p = vec![0.; h * h];
@@ -432,7 +468,7 @@ impl Linear {
         let mut tmp = p.clone();
         let mut v = x.clone();
         let mut next = x.clone();
-        for &obs in data {
+        for obs in data {
             next.fill(0.);
             for (col, &value) in a.chunks_exact(h).zip(&x) {
                 for (yi, t) in next.iter_mut().zip(col) {
@@ -451,10 +487,15 @@ impl Linear {
                 }
             }
             p[h * h - 1] += sigma * sigma;
+            let Some(obs) = obs else { continue };
+            observed = true;
             for i in 0..h {
                 v[i] = dot(&p[i * h..(i + 1) * h], l)
             }
             let s = dot(&v, l) + noise * noise;
+            if !s.is_finite() || s <= 0. {
+                return Err("invalid innovation variance");
+            }
             let e = obs - dot(&x, l);
             ll -= 0.5 * ((std::f64::consts::TAU * s).ln() + e * e / s);
             for i in 0..h {
@@ -464,7 +505,7 @@ impl Linear {
                 }
             }
         }
-        if ll.is_finite() {
+        if observed && ll.is_finite() {
             Ok(ll)
         } else {
             Err("nonfinite likelihood")

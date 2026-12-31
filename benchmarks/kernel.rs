@@ -9,6 +9,9 @@ struct Block {
     weight: [f64; N],
 }
 fn main() {
+    if let Some(file) = std::env::args().nth(2) {
+        return profile_run(file);
+    }
     let m = Model::default();
     let eq = m.equilibrium([[0.05, 0.97]; 2], Config::default()).unwrap();
     let path = eq.path;
@@ -71,7 +74,39 @@ fn main() {
         }
         let elapsed = start.elapsed().as_nanos();
         assert_eq!(a, path.distribution);
-        let checksum: f64 = a.iter().enumerate().map(|(i, x)| (i + 1) as f64 * x).sum();
-        println!("{elapsed} {checksum}");
+        println!("{elapsed} {a:?}");
+    }
+}
+
+fn profile_run(file: String) {
+    let serial = std::env::args().nth(3).is_some();
+    let data = empirical::series(file, "GDPC1").unwrap();
+    let trend = empirical::log_trend(&data).unwrap();
+    let model = Model::default().perturb(0, 2, 0.9).unwrap();
+    let filter = profile::OutputFilter::new(&model).unwrap();
+    let grid = profile::ratios();
+    let mut scores = vec![profile::Estimate::default(); grid.len()];
+    let mut file = BufWriter::new(std::fs::File::create(std::env::args().nth(1).unwrap()).unwrap());
+    for v in model
+        .transition
+        .iter()
+        .chain(&model.output_loading())
+        .chain(&grid)
+        .copied()
+        .chain(trend.cycle.iter().map(|v| v.unwrap()))
+    {
+        file.write_all(&v.to_le_bytes()).unwrap();
+    }
+    file.flush().unwrap();
+    for _ in 0..10 {
+        let start = Instant::now();
+        if serial {
+            filter.profile(&trend.cycle, &grid, &mut scores).unwrap();
+        } else {
+            filter.parallel(&trend.cycle, &grid, &mut scores).unwrap();
+        }
+        let elapsed = start.elapsed().as_nanos();
+        let values: Vec<_> = scores.iter().map(|e| e.log_likelihood).collect();
+        println!("{elapsed} {values:?}");
     }
 }
